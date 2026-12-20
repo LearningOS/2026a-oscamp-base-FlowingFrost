@@ -14,11 +14,15 @@ use std::thread;
 /// Create a producer thread that sends each element from items into the channel.
 /// The main thread receives all messages and returns them.
 pub fn simple_send_recv(items: Vec<String>) -> Vec<String> {
-    // TODO: Create channel
-    // TODO: Spawn thread to send each element in items
-    // TODO: In main thread, receive all messages and collect into Vec
-    // Hint: When all Senders are dropped, recv() returns Err
-    todo!()
+    let (tx, rx) = mpsc::channel();
+    let job = thread::spawn(move || {
+        for x in items {
+            tx.send(x).unwrap();
+        }
+    });
+    let out = rx.into_iter().collect();
+    job.join().unwrap();
+    out
 }
 
 /// Create `n_producers` producer threads, each sending a message in format `"msg from {id}"`.
@@ -26,11 +30,20 @@ pub fn simple_send_recv(items: Vec<String>) -> Vec<String> {
 ///
 /// Hint: Use `tx.clone()` to create multiple senders. Note that the original tx must also be dropped.
 pub fn multi_producer(n_producers: usize) -> Vec<String> {
-    // TODO: Create channel
-    // TODO: Clone a sender for each producer
-    // TODO: Remember to drop the original sender, otherwise receiver won't finish
-    // TODO: Collect all messages and sort
-    todo!()
+    let (tx, rx) = mpsc::channel();
+    let jobs: Vec<_> = (0..n_producers)
+        .map(|i| {
+            let t = tx.clone();
+            thread::spawn(move || t.send(format!("msg from {}", i)).unwrap())
+        })
+        .collect();
+    drop(tx);
+    let mut out: Vec<_> = rx.into_iter().collect();
+    for job in jobs {
+        job.join().unwrap();
+    }
+    out.sort();
+    out
 }
 
 #[cfg(test)]

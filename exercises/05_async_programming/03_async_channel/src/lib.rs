@@ -19,7 +19,22 @@ pub async fn producer_consumer(items: Vec<String>) -> Vec<String> {
     // TODO: Spawn producer task: iterate through items, send each one
     // TODO: Spawn consumer task: loop recv until channel closes, collect results
     // TODO: Wait for consumer to complete and return results
-    todo!()
+    let capacity = items.len().max(1);
+    let (tx, mut rx) = mpsc::channel(capacity);
+    let producer = tokio::spawn(async move {
+        for v in items {
+            tx.send(v).await.unwrap();
+        }
+    });
+    let consumer = tokio::spawn(async move {
+        let mut out = Vec::new();
+        while let Some(x) = rx.recv().await {
+            out.push(x);
+        }
+        out
+    });
+    producer.await.unwrap();
+    consumer.await.unwrap()
 }
 
 /// Fan‑in pattern: multiple producers, one consumer.
@@ -31,7 +46,24 @@ pub async fn fan_in(n_producers: usize) -> Vec<String> {
     //       Each sends format!("producer {id}: message")
     // TODO: Drop the original sender (important! otherwise channel won't close)
     // TODO: Consumer loops receiving, collects and sorts
-    todo!()
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut jobs = Vec::new();
+    for i in 0..n_producers {
+        let t = tx.clone();
+        jobs.push(tokio::spawn(async move {
+            t.send(format!("producer {}: message", i)).await.unwrap();
+        }));
+    }
+    drop(tx);
+    let mut out = Vec::new();
+    while let Some(x) = rx.recv().await {
+        out.push(x);
+    }
+    for h in jobs {
+        h.await.unwrap();
+    }
+    out.sort();
+    out
 }
 
 #[cfg(test)]

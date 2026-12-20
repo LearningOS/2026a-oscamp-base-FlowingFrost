@@ -102,8 +102,7 @@ impl Sv39PageTable {
     ///
     /// 提示：右移 (12 + level * 9) 位，然后与 0x1FF 做掩码。
     pub fn extract_vpn(va: u64, level: usize) -> usize {
-        // TODO: 从虚拟地址中提取指定级别的 VPN 索引
-        todo!()
+        ((va >> (12 + 9 * level)) & 0x1ff) as usize
     }
 
     /// 建立从虚拟页到物理页的映射（4KB 页）。
@@ -119,7 +118,23 @@ impl Sv39PageTable {
         // 对于中间层级（level 2 和 level 1），如果对应 VPN 的页表项（PTE）无效（PTE_V == 0），
         // 则需要分配一个新的页表节点（使用 alloc_node），并将新节点的 PPN 写入当前 PTE（仅设置 PTE_V 标志）。
         // 最后在 level 0 的 PTE 中写入目标物理页号（pa >> 12）和 flags。
-        todo!()
+        let mut node = self.root_ppn;
+        for level in (1..=2).rev() {
+            let idx = Self::extract_vpn(va, level);
+            let pte = self.nodes[&node].entries[idx];
+            if pte & PTE_V == 0 {
+                let next = self.alloc_node();
+                self.nodes.get_mut(&node).unwrap().entries[idx] =
+                    (next << PPN_SHIFT) | PTE_V;
+                node = next;
+            } else {
+                assert_eq!(pte & (PTE_R | PTE_W | PTE_X), 0, "overlapping leaf");
+                node = pte >> PPN_SHIFT;
+            }
+        }
+        let idx = Self::extract_vpn(va, 0);
+        self.nodes.get_mut(&node).unwrap().entries[idx] =
+            ((pa >> 12) << PPN_SHIFT) | flags | PTE_V;
     }
 
     /// 遍历三级页表，将虚拟地址翻译为物理地址。
@@ -141,7 +156,22 @@ impl Sv39PageTable {
         // 如果 PTE 是叶节点（即 R、W、X 标志位中有至少一个被置位），则可以直接使用该 PTE 中的物理页号（PPN）计算最终的物理地址。
         // 否则，该 PTE 指向下一级页表节点，继续遍历下一级。
         // 遍历到 level 0 时，PTE 必须是叶节点。
-        todo!()
+        let mut node = self.root_ppn;
+        for level in (0..=2).rev() {
+            let Some(table) = self.nodes.get(&node) else {
+                break;
+            };
+            let pte = table.entries[Self::extract_vpn(va, level)];
+            if pte & PTE_V == 0 {
+                break;
+            }
+            node = pte >> PPN_SHIFT;
+            if pte & (PTE_R | PTE_W | PTE_X) != 0 {
+                let mask = (1u64 << (12 + 9 * level)) - 1;
+                return TranslateResult::Ok(((node << 12) & !mask) | (va & mask));
+            }
+        }
+        TranslateResult::PageFault
     }
 
     /// 建立大页映射（2MB superpage，在 level 1 设叶子 PTE）。
@@ -160,7 +190,20 @@ impl Sv39PageTable {
         // 你需要在 level 2 找到或创建中间页表节点，然后在 level 1 写入叶子 PTE。
         // 注意大页的物理页号计算方式与普通页相同（pa >> 12），
         // 但翻译时 offset 包含虚拟地址的低 21 位（VPN[0] 部分 + 12 位页内偏移）。
-        todo!()
+        let mut node = self.root_ppn;
+        let idx2 = Self::extract_vpn(va, 2);
+        let pte = self.nodes[&node].entries[idx2];
+        if pte & PTE_V == 0 {
+            let next = self.alloc_node();
+            self.nodes.get_mut(&node).unwrap().entries[idx2] = (next << PPN_SHIFT) | PTE_V;
+            node = next;
+        } else {
+            assert_eq!(pte & (PTE_R | PTE_W | PTE_X), 0, "overlapping leaf");
+            node = pte >> PPN_SHIFT;
+        }
+        let idx = Self::extract_vpn(va, 1);
+        self.nodes.get_mut(&node).unwrap().entries[idx] =
+            ((pa >> 12) << PPN_SHIFT) | flags | PTE_V;
     }
 }
 

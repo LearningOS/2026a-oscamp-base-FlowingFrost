@@ -63,8 +63,9 @@ unsafe impl Send for FreeListAllocator {}
 unsafe impl Sync for FreeListAllocator {}
 #[cfg(not(test))]
 unsafe impl Send for FreeListAllocator {}
-#[cfg(not(test))]
-unsafe impl Sync for FreeListAllocator {}
+// The non-test UnsafeCell free list requires external synchronization of the
+// whole operation, so FreeListAllocator intentionally does not implement Sync
+// outside of tests (where the Mutex covers every list access).
 
 impl FreeListAllocator {
     /// # Safety
@@ -108,30 +109,70 @@ unsafe impl GlobalAlloc for FreeListAllocator {
         let size = layout.size().max(core::mem::size_of::<FreeBlock>());
         let align = layout.align().max(core::mem::align_of::<FreeBlock>());
 
-        // TODO: Step 1 — traverse free_list, find a suitable block (first-fit)
-        //
-        // Hints:
-        // - Use prev_ptr and curr to traverse the list
-        // - Check if curr address satisfies align, and (*curr).size >= size
-        // - If found, remove it from the list (update prev's next or the free_list head)
-        // - Return curr as *mut u8
+        // Step 1 — first-fit search of the free list. Hold the lock for the
+        // whole traversal/unlink so concurrent allocations cannot race.
+        {
+            #[cfg(test)]
+            let mut guard = self.free_list.lock().unwrap();
+            #[cfg(test)]
+            let mut link = &mut *guard;
+            #[cfg(not(test))]
+            let mut link = unsafe { &mut *self.free_list.get() };
+            while !(*link).is_null() {
+                let p = *link;
+                unsafe {
+                    if (*p).size >= size && (p as usize) % align == 0 {
+                        *link = (*p).next;
+                        return p.cast();
+                    }
+                    link = &mut (*p).next;
+                }
+            }
+        }
 
-        // TODO: Step 2 — no suitable block in free_list, allocate from bump region
-        //
-        // Same logic as 02_bump_allocator's alloc
-        todo!()
+        // Step 2 — no suitable free block; carve from the bump region.
+        let mask = align - 1;
+        let mut old = self
+            .bump_next
+            .load(core::sync::atomic::Ordering::Relaxed);
+        loop {
+            let Some(tmp) = old.checked_add(mask) else {
+                return null_mut();
+            };
+            let start = tmp & !mask;
+            let Some(end) = start.checked_add(size) else {
+                return null_mut();
+            };
+            if end > self.heap_end {
+                return null_mut();
+            }
+            match self.bump_next.compare_exchange_weak(
+                old,
+                end,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return start as *mut u8,
+                Err(actual) => old = actual,
+            }
+        }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let size = layout.size().max(core::mem::size_of::<FreeBlock>());
 
-        // TODO: Insert the freed block at the head of free_list
-        //
-        // Steps:
-        // 1. Cast ptr to *mut FreeBlock
-        // 2. Write FreeBlock { size, next: current list head }
-        // 3. Update free_list head to ptr
-        todo!()
+        // Insert the freed block at the head of the free list.
+        #[cfg(test)]
+        let mut guard = self.free_list.lock().unwrap();
+        #[cfg(test)]
+        let head = &mut *guard;
+        #[cfg(not(test))]
+        let head = unsafe { &mut *self.free_list.get() };
+        let p = ptr.cast::<FreeBlock>();
+        unsafe {
+            p.write(FreeBlock { size, next: *head });
+        }
+        *head = p;
     }
 }
 
